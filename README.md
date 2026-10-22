@@ -78,17 +78,17 @@ Gesture control = MediaPipe hand landmarks (~30 lines, CPU webcam) + mapping to 
 
 | Reference | Approach | Glue needed for this repo |
 |-----------|----------|---------------------------|
-| [`mernaahany/teleoperation-robot-arm`](https://github.com/mernaahany/teleoperation-robot-arm) | MediaPipe hand pos + pinch = gripper → arm joints | Reuse mapping logic; replace ROS/RPi part with our sim teleop |
+| [`mernaahany/teleoperation-robot-arm`](https://github.com/mernaahany/teleoperation-robot-arm) | MediaPipe hand pos + pinch = gripper → arm joints | ~~reuse mapping logic~~ → **now built in**: `python teleop_pick.py --gestures` |
 | [`AFK-Kireeti/Lerobot-SO101`](https://github.com/AFK-Kireeti/Lerobot-SO101) | Hand tracking + ArUco cube + IMU, ROS2/MoveIt | Heavy: needs Raspberry Pi 5 + ROS2 stack |
 | [`Eventual-Inc/daft-physical-ai` hands demo](https://github.com/Eventual-Inc/daft-physical-ai/blob/main/examples/hands/demo.md) | MediaPipe over LeRobot datasets (analysis, not control) | Wrong direction — detects hands in recorded data |
 | [Hand-shadowing paper (arXiv 2603.11383)](https://arxiv.org/html/2603.11383v1) | RealSense depth cam on glasses → IK → SO-ARM101, PyBullet preview | Best fit technically; needs ~$250 Intel RealSense |
 
-Planned for this repo: a MediaPipe gesture branch of `teleop_pick.py` (open hand steers, pinch grips; `pip install mediapipe opencv-python`). Caveat: single-webcam depth is guesswork and tracking jitters — for **clean training data**, leader arm or gamepad still beats gestures.
+Planned for this repo: ~~a MediaPipe gesture branch~~ **done**: `--gestures` flag — open hand steers via warm-seeded position-only IK (`pick_lib`), pinch (thumb–index) grips, hysteresis + low-pass smoothing, no-hand frames freeze controls, keyboard stays live as fallback. Caveat: single-webcam depth is a palm-size proxy and tracking jitters — for **clean training data**, leader arm or gamepad still beats gestures.
 
 <tool_call>edit<arg_key>newString</arg_key><arg_value>- [x] Converter byte-accurate vs reference dataset
 - [ ] ≥30 quality episodes (currently a handful)
 - [ ] gamepad teleop branch (cheap analog input for easier demo collection)
-- [ ] webcam gesture teleop branch (MediaPipe hand tracking → sim joints)
+- [x] webcam gesture teleop branch (MediaPipe hand tracking → sim joints)
 - [ ] ACT fine-tune on GPU, evaluate in-sim
 - [ ] (stretch) visual policy input — the `front` camera feed is already recorded for it
 
