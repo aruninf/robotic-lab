@@ -60,8 +60,21 @@ Outputs `lerobot_sod101_pick/` with the exact v2.1 layout of `lerobot_batch_001`
 ## Status / roadmap
 
 - [x] Teleop + recorder verified end-to-end (real episodes recorded & validated)
-- [x] Converter byte-accurate vs reference dataset
+Click the window once if keys don't register. Recipe per take: hover over cube → descend onto it → hold `SPACE` ~2 s → lift → carry over bucket → release → `t`.
+
+### Input devices: keyboard vs options
+
+Keyboard teleop works, but binary keys are the hardest way to drive precise motion. Alternatives:
+
+| Device | Cost | Notes |
+|--------|------|-------|
+| Gamepad (Xbox / PS / 8BitDo) | ~$0–25 (if you own one) | Analog sticks = smooth proportional steering; planned: pygame branch in `teleop_pick.py` |
+| 3Dconnexion SpaceMouse | ~$80–130 | 3-D push/puck control, built-in lerobot teleop support |
+| Real **SO-101 Leader** arm | ~$130–180 | The proper way: grab its joints, the simulated arm mirrors you incl. gripper — how the reference lerobot demos were collected. Reusable later to drive a real *follower* arm (sim-to-real) |
+
+<tool_call>edit<arg_key>newString</arg_key><arg_value>- [x] Converter byte-accurate vs reference dataset
 - [ ] ≥30 quality episodes (currently a handful)
+- [ ] gamepad teleop branch (cheap analog input for easier demo collection)
 - [ ] ACT fine-tune on GPU, evaluate in-sim
 - [ ] (stretch) visual policy input — the `front` camera feed is already recorded for it
 
