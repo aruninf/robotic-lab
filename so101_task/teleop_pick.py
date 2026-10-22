@@ -14,7 +14,7 @@ Controls (window must have focus):
   left-drag orbit camera, scroll zoom, ESC quit
 """
 import numpy as np
-import time, os
+import sys, os, time
 import mujoco
 from mujoco.glfw import glfw
 
@@ -31,11 +31,30 @@ BINDS = {                                   # glfw key -> (ctrl idx, deg/frame)
     glfw.KEY_Z: (3, +1.5), glfw.KEY_X: (3, -1.5),   # wrist_flex
     glfw.KEY_C: (4, +2.0), glfw.KEY_V: (4, -2.0),   # wrist_roll
 }
-OPEN_V, CLOSE_V = -0.17, 1.75
+OPEN_V, CLOSE_V = 1.745, -0.145      # jaw kinematics: -0.175 = jaw meets fixed jaw (closed); +1.745 = fully open
+WS_MIN = np.array([0.03, -0.10, 0.02])      # sim workspace the hand steers inside
+WS_MAX = np.array([0.28,  0.20, 0.32])
 CAM_H, CAM_W = 480, 640
 REC_HZ = 30
-BUCKET_CENTER = np.array([0.02, 0.145, 0.08])
+BUCKET_CENTER = np.array([0.10, 0.20, 0.08])
 CUBE_BODY = mujoco.mj_name2id(M, mujoco.mjtObj.mjOBJ_BODY, "cube")
+GRIP_BODY = mujoco.mj_name2id(M, mujoco.mjtObj.mjOBJ_BODY, "gripper")
+SITE_ID = mujoco.mj_name2id(M, mujoco.mjtObj.mjOBJ_SITE, "gripperframe")
+EQ_ID = mujoco.mj_name2id(M, mujoco.mjtObj.mjOBJ_EQUALITY, "sticky_grip")
+
+def stick_weld():
+    """weld the cube so its center rides exactly at the gripper site (claw plane):
+    no sideways ride-offset while pan swings, and site-over-bucket = cube-over-bucket.
+    shortcut: welded ride ignores jaw clearance; upgrading needs corrected jaw meshes."""
+    conj = np.zeros(4); mujoco.mju_negQuat(conj, D.xquat[GRIP_BODY])
+    # NOTE (verified on 3.10): weld's [0:3] slot = body1-in-body2 translation;
+    # the [3:6] slot is an anchor offset and mutates the pose when used for this
+    p_local = np.zeros(3); mujoco.mju_rotVecQuat(p_local, D.site_xpos[SITE_ID] - D.xpos[GRIP_BODY], conj)
+    q_rel = np.zeros(4); mujoco.mju_mulQuat(q_rel, conj, D.xquat[CUBE_BODY])
+    M.eq_data[EQ_ID][:] = 0.0
+    M.eq_data[EQ_ID][0:3] = p_local
+    M.eq_data[EQ_ID][6:10] = q_rel
+    D.eq_active[EQ_ID] = True             # NOTE: 3.10 runtime state lives on data
 
 pressed = set()
 recording = False
@@ -84,9 +103,11 @@ def on_press(key):
 def reset_arm():
     D.ctrl[:6] = 0
     D.qpos[:6] = 0
-    D.qpos[6:9] = [0.16, 0.0, 0.085]
+    D.qpos[6:9] = [0.16, 0.0, 0.166]     # cube on its pedestal
     D.qpos[9:13] = [1, 0, 0, 0]
     D.qvel[:] = 0
+    if EQ_ID >= 0:
+        D.eq_active[EQ_ID] = False
     mujoco.mj_forward(M, D)
 
 def clamp(i):
@@ -103,6 +124,13 @@ def tick():
         D.ctrl[5] = tgt
     else:
         D.ctrl[5] = np.clip(D.ctrl[5] + step, *M.actuator_ctrlrange[5])
+    # sticky grip: weld cube when commanded closed & near it; weld off on open
+    near = np.linalg.norm(D.site_xpos[SITE_ID] - D.xpos[CUBE_BODY]) < 0.055
+    if EQ_ID >= 0:
+        if near and D.ctrl[5] < 0.0 and not D.eq_active[EQ_ID]:
+            stick_weld()
+        elif D.ctrl[5] > 0.3:
+            D.eq_active[EQ_ID] = False
     mujoco.mj_step(M, D)
     mujoco.mj_step(M, D)
     ep_t = D.time
@@ -121,6 +149,76 @@ def record_frame():
 ep_t = 0.0
 CAM_ID = mujoco.mj_name2id(M, mujoco.mjtObj.mjOBJ_CAMERA, "front")
 
+# ---------------- gesture teleop (MediaPipe webcam hands) ----------------
+class HandCursor:
+    """webcam hand -> smoothed 3D sim target + pinch (thumb-index). Keyboard still works."""
+    def __init__(self):
+        import cv2, mediapipe as mp
+        self._cv2, self._mp = cv2, mp
+        self.cap = cv2.VideoCapture(0)
+        self.hands = mp.solutions.hands.Hands(max_num_hands=1,
+                                              min_detection_confidence=0.6,
+                                              min_tracking_confidence=0.5)
+        self.tgt = np.array([0.16, 0.0, 0.20])   # starts above the cube
+        self.pin = False
+        self.bad = 0
+        self.tracked = False
+
+    def update(self):
+        cv2 = self._cv2
+        ok, frame = self.cap.read()
+        if not ok:
+            self.bad += 1
+            if self.bad == 15:
+                print("\nno webcam frames — grant camera access: System Settings → "
+                      "Privacy & Security → Camera → allow your terminal, then restart\n")
+            return self.tgt, self.pin, False
+        self.bad = 0
+        frame = cv2.flip(frame, 1)
+        res = self.hands.process(frame[..., ::-1])
+        self.tracked = bool(res.multi_hand_landmarks)
+        if self.tracked:
+            lm = res.multi_hand_landmarks[0].landmark
+            palm = max(float(np.hypot(lm[5].x - lm[0].x, lm[5].y - lm[0].y)), 1e-6)  # depth proxy
+            ratio = float(np.hypot(lm[4].x - lm[8].x, lm[4].y - lm[8].y)) / palm
+            if ratio < 0.30: self.pin = True
+            elif ratio > 0.40: self.pin = False
+            # image axes -> sim axes: x right, y top->up, palm size -> forward reach
+            raw = np.array([
+                WS_MIN[0] + (WS_MAX[0] - WS_MIN[0]) * lm[5].x,
+                WS_MAX[1] + (WS_MIN[1] - WS_MAX[1]) * float(np.clip((palm - 0.10) / 0.22, 0, 1)),
+                WS_MAX[2] + (WS_MIN[2] - WS_MAX[2]) * lm[5].y,
+            ])
+            self.tgt = self.tgt + 0.35 * (raw - self.tgt)      # low-pass, kills jitter
+            for pt in (4, 5, 8, 0):
+                cv2.circle(frame, (int(lm[pt].x * frame.shape[1]), int(lm[pt].y * frame.shape[0])), 4, (0, 255, 255), -1)
+            cv2.putText(frame, f"pinch={'CLOSE' if self.pin else 'open'} ({ratio:.2f})",
+                        (8, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2)
+        else:
+            cv2.putText(frame, "no hand — keyboard fallback active", (8, 28),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 128, 255), 2)
+        small = cv2.resize(frame, (frame.shape[1] // 3, frame.shape[0] // 3))
+        cv2.imshow("hand control", small)
+        cv2.waitKey(1)
+        return self.tgt, self.pin, self.tracked
+
+    def close(self):
+        self.cap.release()
+        self._cv2.destroyAllWindows()
+
+def gesture_step(gest, ik_sim):
+    """hand -> IK target -> rate-limited servo ctrl; pinch drives gripper."""
+    tgt, pinch, tracked = gest.update()
+    if not tracked:
+        return
+    q = ik_sim.ik(tgt, D.qpos[:6].copy(), axis=None, iters=50)   # position-only: wrist cone is too tight for axis=DOWN
+    for j in range(5):
+        D.ctrl[j] = float(np.clip(q[j], D.ctrl[j] - 0.07, D.ctrl[j] + 0.07))
+    # pinch overrides SPACE for the gripper
+    step = DEG(30) * np.sign((CLOSE_V if pinch else OPEN_V) - D.ctrl[5])
+    new = D.ctrl[5] + step
+    D.ctrl[5] = float(min(new, CLOSE_V)) if step > 0 else float(max(new, OPEN_V))
+
 def key_cb(window, key, scancode, action, mods):
     global pressed, last_key
     if key == glfw.KEY_ESCAPE and action == glfw.PRESS:
@@ -138,6 +236,13 @@ def key_cb(window, key, scancode, action, mods):
 
 def main():
     global ep_t, recording, last_rec
+    use_gestures = "--gestures" in sys.argv
+    gest = None
+    ik_sim = None
+    if use_gestures:
+        import pick_lib
+        gest = HandCursor()
+        ik_sim = pick_lib.Sim()      # own model/data, used only for IK math
     if not glfw.init():
         raise SystemExit("glfw init failed")
     glfw.window_hint(glfw.SAMPLES, 4)
@@ -185,6 +290,8 @@ def main():
     while not glfw.window_should_close(window):
         # physics + record
         tick()
+        if gest is not None:
+            gesture_step(gest, ik_sim)
         now = time.time()
         if auto and time.time() - t0 >= auto[0]:
             auto.pop(0)
@@ -204,6 +311,7 @@ def main():
         mujoco.mjr_overlay(mujoco.mjtFontScale.mjFONTSCALE_150,
                            mujoco.mjtGridPos.mjGRID_TOPLEFT, viewport,
                            f"rec={recording}  last key: {last_key}  SPACE=grip  r=reset  ESC=quit",
+                           ("hand: pinch=grip  " if gest is not None else "") +
                            "w/s lift  a/d pan  q/e elbow  z/x wrist  c/v roll  t=record",
                            ctx)
         mujoco.mjr_render(viewport, scene, ctx)
@@ -215,6 +323,8 @@ def main():
     if len(buf["t"]) > 30:
         save_episode()
     glfw.terminate()
+    if gest is not None:
+        gest.close()
     print("bye.")
 
 if __name__ == "__main__":
