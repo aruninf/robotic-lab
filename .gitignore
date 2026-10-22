@@ -1,0 +1,6 @@
+.venv/
+__pycache__/
+.DS_Store
+episodes/
+lerobot_sod101_pick/
+*.npz

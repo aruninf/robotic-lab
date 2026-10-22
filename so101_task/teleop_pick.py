@@ -1,0 +1,221 @@
+"""teleop_pick.py — drive the SO-101 with the keyboard in its own window.
+No Accessibility permission needed: keys are read from the sim window itself
+(GLFW callbacks), not globally — pynput is not used (crashes on macOS 26).
+
+Recording matches the pretrained checkpoint davidlinjiahao/lerobot_so101_base
+_sim_pickplace schema: observation.state (12) = 6 joints + cube pos (3) +
+cube-to-bin vector (3); observation.images.front (480x640 RGB); action (6); 30 Hz.
+
+Run:   ../.venv/bin/mjpython teleop_pick.py     (from ~/robot-lab/so101_task)
+
+Controls (window must have focus):
+  w/s shoulder_lift   a/d pan   q/e elbow   z/x wrist_flex   c/v roll
+  SPACE gripper (hold close, release open)  r reset  t record start/stop
+  left-drag orbit camera, scroll zoom, ESC quit
+"""
+import numpy as np
+import time, os
+import mujoco
+from mujoco.glfw import glfw
+
+M = mujoco.MjModel.from_xml_path("scene_task.xml")
+D = mujoco.MjData(M)
+EPISODE_DIR = "episodes"
+os.makedirs(EPISODE_DIR, exist_ok=True)
+
+DEG = np.radians
+BINDS = {                                   # glfw key -> (ctrl idx, deg/frame)
+    glfw.KEY_A: (0, +1.2), glfw.KEY_D: (0, -1.2),   # shoulder_pan
+    glfw.KEY_W: (1, +1.0), glfw.KEY_S: (1, -1.0),   # shoulder_lift
+    glfw.KEY_Q: (2, +1.2), glfw.KEY_E: (2, -1.2),   # elbow_flex
+    glfw.KEY_Z: (3, +1.5), glfw.KEY_X: (3, -1.5),   # wrist_flex
+    glfw.KEY_C: (4, +2.0), glfw.KEY_V: (4, -2.0),   # wrist_roll
+}
+OPEN_V, CLOSE_V = -0.17, 1.75
+CAM_H, CAM_W = 480, 640
+REC_HZ = 30
+BUCKET_CENTER = np.array([0.02, 0.145, 0.08])
+CUBE_BODY = mujoco.mj_name2id(M, mujoco.mjtObj.mjOBJ_BODY, "cube")
+
+pressed = set()
+recording = False
+rec_count = 0
+last_key = "-"
+buf = {"t": [], "state": [], "action": [], "image": []}
+renderer = None
+last_rec = 0.0
+
+def next_episode_id():
+    n = len([f for f in os.listdir(EPISODE_DIR) if f.endswith(".npz")])
+    return f"{n:04d}"
+
+def save_episode():
+    global buf, ep_t, rec_count
+    if len(buf["t"]) < 30:
+        if recording:
+            print("episode too short, not saved")
+            return False
+    else:
+        eid = next_episode_id()
+        np.savez_compressed(
+            os.path.join(EPISODE_DIR, f"episode_{eid}.npz"),
+            t=np.array(buf["t"]),
+            state=np.array(buf["state"]),
+            action=np.array(buf["action"]),
+            image=np.array(buf["image"]),
+            fps=REC_HZ,
+            task="pick cube, drop in bucket",
+        )
+        print(f"\nsaved episode_{eid}.npz  ({len(buf['t'])} frames @ {REC_HZ} Hz)\n", flush=True)
+    buf = {"t": [], "state": [], "action": [], "image": []}   # always reset (short ones too)
+
+def on_press(key):
+    global recording, renderer, ep_t, rec_count
+    if key == "t":
+        if recording:
+            recording = False
+            save_episode()
+        else:
+            recording = True
+            if renderer is None:
+                renderer = mujoco.Renderer(M, height=CAM_H, width=CAM_W)
+            print("recording...", flush=True)
+
+def reset_arm():
+    D.ctrl[:6] = 0
+    D.qpos[:6] = 0
+    D.qpos[6:9] = [0.16, 0.0, 0.085]
+    D.qpos[9:13] = [1, 0, 0, 0]
+    D.qvel[:] = 0
+    mujoco.mj_forward(M, D)
+
+def clamp(i):
+    return np.clip(D.ctrl[i], *M.actuator_ctrlrange[i])
+
+def tick():
+    for i_key, (i, dps) in BINDS.items():
+        if i_key in pressed:
+            D.ctrl[i] = np.clip(D.ctrl[i] + DEG(dps), *M.actuator_ctrlrange[i])
+    # gripper: sweep toward open/close at 30 deg per tick
+    tgt = CLOSE_V if glfw.KEY_SPACE in pressed else OPEN_V
+    step = DEG(30) * np.sign(tgt - D.ctrl[5])
+    if abs(tgt - D.ctrl[5]) <= step:
+        D.ctrl[5] = tgt
+    else:
+        D.ctrl[5] = np.clip(D.ctrl[5] + step, *M.actuator_ctrlrange[5])
+    mujoco.mj_step(M, D)
+    mujoco.mj_step(M, D)
+    ep_t = D.time
+
+def record_frame():
+    global ep_t
+    mujoco.mj_forward(M, D)      # fresh kinematics before render
+    renderer.update_scene(D, camera=CAM_ID)
+    img = renderer.render()
+    cube = D.xpos[CUBE_BODY].copy()
+    buf["t"].append(D.time)
+    buf["state"].append(np.concatenate([D.qpos[:6], cube, BUCKET_CENTER - cube]))
+    buf["action"].append(D.ctrl[:6].copy())
+    buf["image"].append(img)
+
+ep_t = 0.0
+CAM_ID = mujoco.mj_name2id(M, mujoco.mjtObj.mjOBJ_CAMERA, "front")
+
+def key_cb(window, key, scancode, action, mods):
+    global pressed, last_key
+    if key == glfw.KEY_ESCAPE and action == glfw.PRESS:
+        glfw.set_window_should_close(window, 1)
+        return
+    if action in (glfw.PRESS, glfw.REPEAT):
+        if key not in pressed:                      # first press only: proof keys arrive
+            print(f"key {chr(key) if 32 <= key < 127 else key} down", flush=True)
+            last_key = chr(key) if 32 <= key < 127 else "?"
+        pressed.add(key)
+        if key == glfw.KEY_T and action == glfw.PRESS:
+            on_press("t")
+    elif action == glfw.RELEASE:
+        pressed.discard(key)
+
+def main():
+    global ep_t, recording, last_rec
+    if not glfw.init():
+        raise SystemExit("glfw init failed")
+    glfw.window_hint(glfw.SAMPLES, 4)
+    w, h = 1280, 800
+    window = glfw.create_window(w, h, "SO-101 teleop — keys control the arm", None, None)
+    if not window:
+        glfw.terminate()
+        raise SystemExit("window failed")
+    glfw.make_context_current(window)
+    glfw.set_key_callback(window, key_cb)
+    glfw.swap_interval(1)
+    # macOS: background-launched processes don't get key focus unless activated
+    try:
+        from AppKit import NSApplication, NSApplicationActivationPolicyRegular
+        app = NSApplication.sharedApplication()
+        app.setActivationPolicy_(NSApplicationActivationPolicyRegular)
+        app.activateIgnoringOtherApps_(True)
+    except ImportError:
+        pass                       # headless/tests: no window server
+    glfw.show_window(window)
+    glfw.focus_window(window)
+
+    cam = mujoco.MjvCamera()
+    cam.type = mujoco.mjtCamera.mjCAMERA_FREE
+    cam.lookat[:] = [0.14, 0.02, 0.10]
+    cam.distance = 0.85
+    cam.azimuth = 130.0
+    cam.elevation = -22.0
+    opt = mujoco.MjvOption()
+    scene = mujoco.MjvScene(M, maxgeom=20000)
+    ctx = mujoco.MjrContext(M, mujoco.mjtFontScale.mjFONTSCALE_150)
+    viewport = mujoco.MjrRect(0, 0, w, h)
+
+    def framebuffer_cb(window, fw, fh):
+        nonlocal viewport
+        viewport.width, viewport.height = fw, fh
+    glfw.set_framebuffer_size_callback(window, framebuffer_cb)
+
+    reset_arm()
+    print("\nTeleop live. w/s lift · a/d pan · q/e elbow · z/x wrist · c/v roll · SPACE grip · t record · r reset · ESC quit")
+    print("Goal: sweep the cube up from the table, carry it over the blue bucket, release.\n")
+
+    auto = [float(x) for x in os.environ.get("TELEOP_AUTO_RECORD", "").split(",") if x]
+    t0 = time.time()
+    while not glfw.window_should_close(window):
+        # physics + record
+        tick()
+        now = time.time()
+        if auto and time.time() - t0 >= auto[0]:
+            auto.pop(0)
+            on_press("t")
+        if auto and time.time() - t0 >= auto[0]:
+            auto.pop(0)
+            on_press("t")
+        if recording and now - last_rec >= 1.0 / REC_HZ:
+            last_rec = now
+            record_frame()
+        if glfw.KEY_R in pressed:
+            pressed.discard(glfw.KEY_R)
+            reset_arm()
+        # render
+        mujoco.mjv_updateScene(M, D, opt, mujoco.MjvPerturb(), cam,
+                               mujoco.mjtCatBit.mjCAT_ALL, scene)
+        mujoco.mjr_overlay(mujoco.mjtFontScale.mjFONTSCALE_150,
+                           mujoco.mjtGridPos.mjGRID_TOPLEFT, viewport,
+                           f"rec={recording}  last key: {last_key}  SPACE=grip  r=reset  ESC=quit",
+                           "w/s lift  a/d pan  q/e elbow  z/x wrist  c/v roll  t=record",
+                           ctx)
+        mujoco.mjr_render(viewport, scene, ctx)
+        glfw.swap_buffers(window)
+        glfw.poll_events()
+        # pace ~120Hz physics interaction
+        time.sleep(max(0.0, 1.0 / 120 - (time.time() - now)))
+
+    if len(buf["t"]) > 30:
+        save_episode()
+    glfw.terminate()
+    print("bye.")
+
+if __name__ == "__main__":
+    main()
