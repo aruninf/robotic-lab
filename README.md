@@ -62,7 +62,7 @@ Outputs `lerobot_sod101_pick/` with the exact v2.1 layout of `lerobot_batch_001`
 - [x] Teleop + recorder verified end-to-end (real episodes recorded & validated)
 Click the window once if keys don't register. Recipe per take: hover over cube → descend onto it → hold `SPACE` ~2 s → lift → carry over bucket → release → `t`.
 
-### Input devices: keyboard vs options
+### Input devices: keyboard vs alternatives
 
 Keyboard teleop works, but binary keys are the hardest way to drive precise motion. Alternatives:
 
@@ -72,9 +72,23 @@ Keyboard teleop works, but binary keys are the hardest way to drive precise moti
 | 3Dconnexion SpaceMouse | ~$80–130 | 3-D push/puck control, built-in lerobot teleop support |
 | Real **SO-101 Leader** arm | ~$130–180 | The proper way: grab its joints, the simulated arm mirrors you incl. gripper — how the reference lerobot demos were collected. Reusable later to drive a real *follower* arm (sim-to-real) |
 
+### Webcam hand-gesture teleop (GitHub refs)
+
+Gesture control = MediaPipe hand landmarks (~30 lines, CPU webcam) + mapping to joint targets. Existing projects are wired to their own hardware stacks, not directly to this sim:
+
+| Reference | Approach | Glue needed for this repo |
+|-----------|----------|---------------------------|
+| [`mernaahany/teleoperation-robot-arm`](https://github.com/mernaahany/teleoperation-robot-arm) | MediaPipe hand pos + pinch = gripper → arm joints | Reuse mapping logic; replace ROS/RPi part with our sim teleop |
+| [`AFK-Kireeti/Lerobot-SO101`](https://github.com/AFK-Kireeti/Lerobot-SO101) | Hand tracking + ArUco cube + IMU, ROS2/MoveIt | Heavy: needs Raspberry Pi 5 + ROS2 stack |
+| [`Eventual-Inc/daft-physical-ai` hands demo](https://github.com/Eventual-Inc/daft-physical-ai/blob/main/examples/hands/demo.md) | MediaPipe over LeRobot datasets (analysis, not control) | Wrong direction — detects hands in recorded data |
+| [Hand-shadowing paper (arXiv 2603.11383)](https://arxiv.org/html/2603.11383v1) | RealSense depth cam on glasses → IK → SO-ARM101, PyBullet preview | Best fit technically; needs ~$250 Intel RealSense |
+
+Planned for this repo: a MediaPipe gesture branch of `teleop_pick.py` (open hand steers, pinch grips; `pip install mediapipe opencv-python`). Caveat: single-webcam depth is guesswork and tracking jitters — for **clean training data**, leader arm or gamepad still beats gestures.
+
 <tool_call>edit<arg_key>newString</arg_key><arg_value>- [x] Converter byte-accurate vs reference dataset
 - [ ] ≥30 quality episodes (currently a handful)
 - [ ] gamepad teleop branch (cheap analog input for easier demo collection)
+- [ ] webcam gesture teleop branch (MediaPipe hand tracking → sim joints)
 - [ ] ACT fine-tune on GPU, evaluate in-sim
 - [ ] (stretch) visual policy input — the `front` camera feed is already recorded for it
 
