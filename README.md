@@ -93,3 +93,6 @@ Planned for this repo: ~~a MediaPipe gesture branch~~ **done**: `--gestures` fla
 - [ ] (stretch) visual policy input — the `front` camera feed is already recorded for it
 
 License: code MIT; `models/SO-ARM100` keeps its upstream license.
+
+---
+**Author & Keywords:** Arun Kumar (`aruninf`) · `arunandroid` · `androidarun` · `arun android` · `arundidauli` · `android arun` · `arun kumar`
